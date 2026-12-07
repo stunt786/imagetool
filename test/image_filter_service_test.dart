@@ -52,6 +52,92 @@ img.Image _gradient(int width, int height) {
   return image;
 }
 
+img.Image _colorGradient(int width, int height) {
+  final image = img.Image(width: width, height: height);
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      final t = x / (width - 1);
+      image.setPixelRgb(
+        x,
+        y,
+        (220 * (1 - t) + 30 * t).round(),
+        (70 * (1 - t) + 90 * t).round(),
+        (30 * (1 - t) + 220 * t).round(),
+      );
+    }
+  }
+  return image;
+}
+
+/// Same colour gradient, but the left half sits in a cast shadow.
+img.Image _colorGradientWithShadow(int width, int height) {
+  final image = img.Image(width: width, height: height);
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      final t = x / (width - 1);
+      var r = 220 * (1 - t) + 40 * t;
+      var g = 110 * (1 - t) + 90 * t;
+      var b = 40 * (1 - t) + 210 * t;
+      if (x < width ~/ 2) {
+        r *= 0.55;
+        g *= 0.55;
+        b *= 0.55;
+      }
+      image.setPixelRgb(x, y, r.round(), g.round(), b.round());
+    }
+  }
+  return image;
+}
+
+/// White page with dark text bars; the right half sits in a cast shadow.
+img.Image _documentTextWithShadow(int width, int height) {
+  final image = img.Image(width: width, height: height);
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      image.setPixelRgb(x, y, 240, 240, 240);
+    }
+  }
+  for (final top in [height ~/ 4, height ~/ 2, 3 * height ~/ 4]) {
+    for (var y = top; y < top + 4 && y < height; y++) {
+      for (var x = width ~/ 8; x < width * 7 ~/ 8; x++) {
+        image.setPixelRgb(x, y, 40, 40, 40);
+      }
+    }
+  }
+  for (var y = 0; y < height; y++) {
+    for (var x = width ~/ 2; x < width; x++) {
+      final p = image.getPixel(x, y);
+      image.setPixelRgb(
+        x,
+        y,
+        (p.r * 0.55).round(),
+        (p.g * 0.55).round(),
+        (p.b * 0.55).round(),
+      );
+    }
+  }
+  return image;
+}
+
+double _meanLumRegion(
+  img.Image image,
+  int x0,
+  int x1,
+  int y0,
+  int y1,
+) {
+  var sum = 0.0;
+  var count = 0;
+  for (var y = y0; y < y1; y++) {
+    for (var x = x0; x < x1; x++) {
+      final p = image.getPixel(x, y);
+      sum += 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
+      count++;
+    }
+  }
+  return sum / count;
+}
+
 double _meanChannel(img.Image image) {
   var sum = 0.0;
   var count = 0;
@@ -100,19 +186,17 @@ void main() {
   group('ImageFilterService entry points', () {
     test('FilterType.none is not a filter and returns null', () async {
       final bytes = _png(_documentPage(64));
-      expect(await ImageFilterService.applyFilter(bytes, FilterType.none),
-          isNull);
+      expect(
+          await ImageFilterService.applyFilter(bytes, FilterType.none), isNull);
       expect(await ImageFilterService.applyPreview(bytes, FilterType.none),
           isNull);
     });
 
     test('undecodable bytes return null', () async {
       final junk = Uint8List.fromList(List<int>.filled(100, 9));
-      expect(
-          await ImageFilterService.applyFilter(junk, FilterType.grayscale),
+      expect(await ImageFilterService.applyFilter(junk, FilterType.grayscale),
           isNull);
-      expect(
-          await ImageFilterService.applyPreview(junk, FilterType.grayscale),
+      expect(await ImageFilterService.applyPreview(junk, FilterType.grayscale),
           isNull);
       expect(await ImageFilterService.rotate90(junk), isNull);
       expect(await ImageFilterService.applyBinarization(junk), isNull);
@@ -120,8 +204,8 @@ void main() {
 
     test('previews are capped to 900px on the longest edge', () async {
       final bytes = _png(_gradient(1000, 600));
-      final result = await ImageFilterService.applyPreview(
-          bytes, FilterType.grayscale);
+      final result =
+          await ImageFilterService.applyPreview(bytes, FilterType.grayscale);
 
       expect(result, isNotNull);
       expect(result!.width, 900);
@@ -224,8 +308,8 @@ void main() {
           image.setPixelRgba(x, y, (x * 5) % 256, (y * 7) % 256, 128, 255);
         }
       }
-      final result =
-          await ImageFilterService.applyFilter(_png(image), FilterType.grayscale);
+      final result = await ImageFilterService.applyFilter(
+          _png(image), FilterType.grayscale);
       expect(result, isNotNull);
 
       final out = img.decodeImage(result!.bytes)!;
@@ -290,9 +374,9 @@ void main() {
     test('shadow removal flattens uneven lighting', () async {
       final bytes = _png(_halfSplit(96));
       final source = img.decodeImage(bytes)!;
-      final beforeGap =
-          (_meanChannelRegion(source, 48, 96) - _meanChannelRegion(source, 0, 48))
-              .abs();
+      final beforeGap = (_meanChannelRegion(source, 48, 96) -
+              _meanChannelRegion(source, 0, 48))
+          .abs();
 
       final result = await ImageFilterService.applyShadowRemoval(bytes);
       expect(result, isNotNull);
@@ -305,6 +389,117 @@ void main() {
       expect((right - left).abs(), lessThan(beforeGap * 0.4),
           reason: 'the shadow seam must be levelled');
       expect(left, greaterThan(160), reason: 'the dark side is lifted');
+    });
+
+    test('enhance reduces broad uneven lighting', () async {
+      final bytes = _png(_halfSplit(96, left: 100, right: 230));
+      final before = img.decodeImage(bytes)!;
+      final result = await ImageFilterService.applyFilter(
+        bytes,
+        FilterType.enhance,
+      );
+
+      expect(result, isNotNull);
+      final out = img.decodeImage(result!.bytes)!;
+      final leftBefore = _meanChannelRegion(before, 0, 48);
+      final rightBefore = _meanChannelRegion(before, 48, 96);
+      final leftAfter = _meanChannelRegion(out, 0, 48);
+      final rightAfter = _meanChannelRegion(out, 48, 96);
+      expect(leftAfter, greaterThan(leftBefore + 20));
+      expect(
+        (rightAfter - leftAfter).abs(),
+        lessThan((rightBefore - leftBefore).abs() * 0.2),
+        reason: 'the detected shadow should be normalized close to lit paper',
+      );
+    });
+
+    test('enhance corrects a gradual sunlight shadow', () async {
+      final bytes = _png(_gradient(120, 80));
+      final source = img.decodeImage(bytes)!;
+      final beforeGap = _meanChannelRegion(source, 96, 120) -
+          _meanChannelRegion(source, 0, 24);
+      final result = await ImageFilterService.applyFilter(
+        bytes,
+        FilterType.enhance,
+      );
+
+      expect(result, isNotNull);
+      final out = img.decodeImage(result!.bytes)!;
+      final afterGap =
+          _meanChannelRegion(out, 96, 120) - _meanChannelRegion(out, 0, 24);
+      expect(afterGap.abs(), lessThan(beforeGap * 0.25));
+    });
+
+    test('enhance preserves saturated color gradients', () async {
+      final result = await ImageFilterService.applyFilter(
+        _png(_colorGradient(96, 64)),
+        FilterType.enhance,
+      );
+
+      expect(result, isNotNull);
+      final out = img.decodeImage(result!.bytes)!;
+      final left = out.getPixel(8, 32);
+      final right = out.getPixel(87, 32);
+      expect(left.r / left.b, greaterThan(3),
+          reason: 'the warm printed color should remain warm');
+      expect(right.b / right.r, greaterThan(3),
+          reason: 'the cool printed color should remain cool');
+    });
+
+    test('enhance removes a cast shadow over colour without flattening hue',
+        () async {
+      final source = _colorGradientWithShadow(160, 100);
+      final beforeGap = (_meanLumRegion(source, 85, 105, 10, 90) -
+              _meanLumRegion(source, 55, 75, 10, 90))
+          .abs();
+
+      final result = await ImageFilterService.applyFilter(
+        _png(source),
+        FilterType.enhance,
+      );
+      expect(result, isNotNull);
+      final out = img.decodeImage(result!.bytes)!;
+      final afterGap = (_meanLumRegion(out, 85, 105, 10, 90) -
+              _meanLumRegion(out, 55, 75, 10, 90))
+          .abs();
+
+      expect(afterGap, lessThan(beforeGap * 0.35),
+          reason: 'the cast shadow should be levelled');
+      final warm = out.getPixel(10, 50);
+      final cool = out.getPixel(150, 50);
+      expect(warm.r, greaterThan(warm.b * 2),
+          reason: 'shadowed warm artwork must stay warm');
+      expect(cool.b, greaterThan(cool.r * 2),
+          reason: 'cool artwork must stay cool');
+    });
+
+    test('enhance restores text contrast inside a cast shadow', () async {
+      final source = _documentTextWithShadow(160, 120);
+      final paperBeforeRight = _meanLumRegion(source, 90, 135, 10, 20);
+      final textBeforeRight = _meanLumRegion(source, 90, 130, 30, 34);
+
+      final result = await ImageFilterService.applyFilter(
+        _png(source),
+        FilterType.enhance,
+      );
+      expect(result, isNotNull);
+      final out = img.decodeImage(result!.bytes)!;
+
+      final paperLeft = _meanLumRegion(out, 25, 70, 10, 20);
+      final paperRight = _meanLumRegion(out, 90, 135, 10, 20);
+      final textLeft = _meanLumRegion(out, 30, 70, 30, 34);
+      final textRight = _meanLumRegion(out, 90, 130, 30, 34);
+
+      expect(paperRight, greaterThan(paperBeforeRight + 60),
+          reason: 'shadowed paper must be lifted');
+      expect((paperRight - paperLeft).abs(), lessThan(25),
+          reason: 'shadow and lit paper must end at the same level');
+      expect(textRight, lessThan(textBeforeRight + 40),
+          reason: 'shadowed text must not be washed out');
+      expect(textRight, lessThan(90));
+      expect(textLeft, lessThan(90));
+      expect(paperRight - textRight, greaterThan(100),
+          reason: 'text must stay clearly separated from the paper');
     });
 
     test('auto brighten lifts an underexposed page', () async {

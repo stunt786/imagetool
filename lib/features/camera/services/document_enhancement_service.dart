@@ -445,7 +445,8 @@ class DocumentEnhancementService {
         }
         if (vals.isNotEmpty) {
           vals.sort();
-          bgGrid[gy * gridCols + gx] = vals[(vals.length * 0.85).floor()].toDouble();
+          bgGrid[gy * gridCols + gx] =
+              vals[(vals.length * 0.85).floor()].toDouble();
         }
       }
     }
@@ -570,8 +571,10 @@ class DocumentEnhancementService {
           interiorPixels++;
         }
       }
-      final interiorRatio = comp.isNotEmpty ? interiorPixels / comp.length : 0.0;
-      final isSolidBlob = interiorRatio >= 0.10 || (blobWidth >= 5 && blobHeight >= 5 && blobArea >= 20);
+      final interiorRatio =
+          comp.isNotEmpty ? interiorPixels / comp.length : 0.0;
+      final isSolidBlob = interiorRatio >= 0.10 ||
+          (blobWidth >= 5 && blobHeight >= 5 && blobArea >= 20);
 
       // An isolated housefly, bug, dirt speck, crumb, or blemish:
       final isHouseflyOrDirt = !isPartOfTextLine &&
@@ -871,7 +874,9 @@ class DocumentEnhancementService {
     for (var i = 0; i < numSlices; i++) {
       var weightedSum = 0.0;
       var weight = 0.0;
-      for (var j = math.max(0, i - 3); j <= math.min(numSlices - 1, i + 3); j++) {
+      for (var j = math.max(0, i - 3);
+          j <= math.min(numSlices - 1, i + 3);
+          j++) {
         final w = 4.0 - (i - j).abs();
         weightedSum += detectedOffsets[j] * w;
         weight += w;
@@ -956,7 +961,8 @@ class DocumentEnhancementService {
         count++;
       }
     }
-    final targetLum = count > 0 ? (sumBgLum / count).clamp(210.0, 250.0) : 240.0;
+    final targetLum =
+        count > 0 ? (sumBgLum / count).clamp(210.0, 250.0) : 240.0;
 
     final out = src.clone();
     for (var y = 0; y < src.height; y++) {
@@ -993,165 +999,104 @@ class DocumentEnhancementService {
     return internalAutoFlattenSmooth(src);
   }
 
-  /// Enhances document photos with uneven lighting, sunlight, or shadows (like shadow.jpg).
-  /// Normalizes illumination, flattens background, sharpens text, and preserves natural paper colors.
+  /// Luminance result of the dedicated Shadow removal filter: a very coarse
+  /// closing field is divided into the page and normalized to 235. Shared by
+  /// the Shadow removal filter and the Enhance filter so both remove the same
+  /// cast shadows.
+  static img.Image internalShadowRemovalLuminance(img.Image image) {
+    final gray = img.grayscale(image.clone());
+
+    // Illumination estimation via morphological closing (dilate then erode) on
+    // a downsampled copy: removes text cleanly without the halo a pure
+    // dilation leaves around dark regions.
+    const bgDim = 64;
+    final smallW = math.max(16, gray.width ~/ bgDim);
+    final smallH = math.max(16, gray.height ~/ bgDim);
+    final small = img.copyResize(gray, width: smallW, height: smallH);
+    final dilated = img.Image(width: smallW, height: smallH);
+    const k = 2;
+    for (var y = 0; y < smallH; y++) {
+      for (var x = 0; x < smallW; x++) {
+        var maxV = 0;
+        for (var dy = -k; dy <= k; dy++) {
+          final ny = (y + dy).clamp(0, smallH - 1);
+          for (var dx = -k; dx <= k; dx++) {
+            final nx = (x + dx).clamp(0, smallW - 1);
+            final v = small.getPixel(nx, ny).r.toInt();
+            if (v > maxV) maxV = v;
+          }
+        }
+        dilated.setPixelRgba(x, y, maxV, maxV, maxV, 255);
+      }
+    }
+    final closed = img.Image(width: smallW, height: smallH);
+    for (var y = 0; y < smallH; y++) {
+      for (var x = 0; x < smallW; x++) {
+        var minV = 255;
+        for (var dy = -k; dy <= k; dy++) {
+          final ny = (y + dy).clamp(0, smallH - 1);
+          for (var dx = -k; dx <= k; dx++) {
+            final nx = (x + dx).clamp(0, smallW - 1);
+            final v = dilated.getPixel(nx, ny).r.toInt();
+            if (v < minV) minV = v;
+          }
+        }
+        closed.setPixelRgba(x, y, minV, minV, minV, 255);
+      }
+    }
+    final blurredSmall = img.gaussianBlur(closed, radius: 4);
+    final bg = img.copyResize(
+      blurredSmall,
+      width: gray.width,
+      height: gray.height,
+    );
+
+    // Division normalization to flatten uneven shadows into clean document background
+    for (var y = 0; y < gray.height; y++) {
+      for (var x = 0; x < gray.width; x++) {
+        final orig = gray.getPixel(x, y).r.toDouble();
+        final bgVal = bg.getPixel(x, y).r.toDouble().clamp(1.0, 255.0);
+        final val = ((orig / bgVal) * 235.0).clamp(0.0, 255.0).toInt();
+        gray.setPixelRgba(x, y, val, val, val, 255);
+      }
+    }
+
+    return img.adjustColor(gray, contrast: 1.15, brightness: 1.05);
+  }
+
+  /// Enhances document photos with uneven lighting while preserving printed
+  /// colors and gradients.
+  ///
+  /// The dedicated Shadow removal filter's illumination normalization runs
+  /// first (auto-detecting and lifting real cast shadows), but its luminance
+  /// gain is applied to the colour channels so hue and artwork gradients are
+  /// preserved. A reflectance curve restores ink contrast and a luminance-only
+  /// unsharp mask restores text edges.
   static img.Image internalEnhanceDocument(img.Image src) {
     if (src.width < 16 || src.height < 16) {
-      return img.adjustColor(src, contrast: 1.25, saturation: 1.15, brightness: 1.05);
+      return img.adjustColor(
+        src,
+        contrast: 1.15,
+        saturation: 1.08,
+        brightness: 1.03,
+      );
     }
 
-    // 1. Downsample for fast illumination background estimation
-    final scale = math.max(1, (math.max(src.width, src.height) / 320).round());
-    final sw = math.max(16, src.width ~/ scale);
-    final sh = math.max(16, src.height ~/ scale);
-    final small = img.copyResize(src, width: sw, height: sh);
-
-    // 2. Morphological max dilation (radius 2) to eliminate text & dark glyphs
-    final w = small.width, h = small.height;
-    final tempMax = img.Image(width: w, height: h);
-    for (var y = 0; y < h; y++) {
-      for (var x = 0; x < w; x++) {
-        var mr = 0, mg = 0, mb = 0;
-        final x0 = math.max(0, x - 2);
-        final x1 = math.min(w - 1, x + 2);
-        for (var kx = x0; kx <= x1; kx++) {
-          final p = small.getPixel(kx, y);
-          if (p.r > mr) mr = p.r.toInt();
-          if (p.g > mg) mg = p.g.toInt();
-          if (p.b > mb) mb = p.b.toInt();
-        }
-        tempMax.setPixelRgb(x, y, mr, mg, mb);
-      }
-    }
-    final dilated = img.Image(width: w, height: h);
-    for (var y = 0; y < h; y++) {
-      final y0 = math.max(0, y - 2);
-      final y1 = math.min(h - 1, y + 2);
-      for (var x = 0; x < w; x++) {
-        var mr = 0, mg = 0, mb = 0;
-        for (var ky = y0; ky <= y1; ky++) {
-          final p = tempMax.getPixel(x, ky);
-          if (p.r > mr) mr = p.r.toInt();
-          if (p.g > mg) mg = p.g.toInt();
-          if (p.b > mb) mb = p.b.toInt();
-        }
-        dilated.setPixelRgb(x, y, mr, mg, mb);
-      }
-    }
-
-    // 3. Morphological min erosion (radius 1) to balance boundaries
-    final tempMin = img.Image(width: w, height: h);
-    for (var y = 0; y < h; y++) {
-      for (var x = 0; x < w; x++) {
-        var mr = 255, mg = 255, mb = 255;
-        final x0 = math.max(0, x - 1);
-        final x1 = math.min(w - 1, x + 1);
-        for (var kx = x0; kx <= x1; kx++) {
-          final p = dilated.getPixel(kx, y);
-          if (p.r < mr) mr = p.r.toInt();
-          if (p.g < mg) mg = p.g.toInt();
-          if (p.b < mb) mb = p.b.toInt();
-        }
-        tempMin.setPixelRgb(x, y, mr, mg, mb);
-      }
-    }
-    final closed = img.Image(width: w, height: h);
-    for (var y = 0; y < h; y++) {
-      final y0 = math.max(0, y - 1);
-      final y1 = math.min(h - 1, y + 1);
-      for (var x = 0; x < w; x++) {
-        var mr = 255, mg = 255, mb = 255;
-        for (var ky = y0; ky <= y1; ky++) {
-          final p = tempMin.getPixel(x, ky);
-          if (p.r < mr) mr = p.r.toInt();
-          if (p.g < mg) mg = p.g.toInt();
-          if (p.b < mb) mb = p.b.toInt();
-        }
-        closed.setPixelRgb(x, y, mr, mg, mb);
-      }
-    }
-
-    // 4. Gaussian blur to create smooth illumination surface
-    final blurred = img.gaussianBlur(closed, radius: 8);
-
-    // 5. Target natural background sampling (68th percentile)
-    final rValues = <int>[];
-    final gValues = <int>[];
-    final bValues = <int>[];
-    for (final p in blurred) {
-      rValues.add(p.r.toInt());
-      gValues.add(p.g.toInt());
-      bValues.add(p.b.toInt());
-    }
-    rValues.sort();
-    gValues.sort();
-    bValues.sort();
-    final pIndex = (rValues.length * 0.68).toInt().clamp(0, rValues.length - 1);
-    final targetR = math.max(80.0, math.min(248.0, rValues[pIndex].toDouble()));
-    final targetG = math.max(80.0, math.min(248.0, gValues[pIndex].toDouble()));
-    final targetB = math.max(80.0, math.min(248.0, bValues[pIndex].toDouble()));
-    final targetLum = 0.299 * targetR + 0.587 * targetG + 0.114 * targetB;
-
-    final bgMap = img.copyResize(blurred, width: src.width, height: src.height);
-
-    // 6. Division normalization + adaptive text darkening
-    final norm = img.Image(width: src.width, height: src.height);
-    for (var y = 0; y < src.height; y++) {
-      for (var x = 0; x < src.width; x++) {
-        final sp = src.getPixel(x, y);
-        final bp = bgMap.getPixel(x, y);
-
-        final bgR = math.max(15.0, bp.r.toDouble());
-        final bgG = math.max(15.0, bp.g.toDouble());
-        final bgB = math.max(15.0, bp.b.toDouble());
-
-        var nr = ((sp.r / bgR) * targetR).clamp(0.0, 255.0);
-        var ng = ((sp.g / bgG) * targetG).clamp(0.0, 255.0);
-        var nb = ((sp.b / bgB) * targetB).clamp(0.0, 255.0);
-
-        final normLum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
-        final diff = math.max(0.0, targetLum - normLum);
-        if (diff > 0.0) {
-          final textFactor = (diff / 50.0).clamp(0.0, 1.0);
-          final darken = 1.0 - 0.38 * math.pow(textFactor, 1.2);
-          nr = (nr * darken).clamp(0.0, 255.0);
-          ng = (ng * darken).clamp(0.0, 255.0);
-          nb = (nb * darken).clamp(0.0, 255.0);
-        }
-
-        norm.setPixelRgba(x, y, nr.round(), ng.round(), nb.round(), sp.a.toInt());
-      }
-    }
-
-    // 7. Unsharp mask for crisp text edges
-    final blurredNorm = img.gaussianBlur(norm, radius: 2);
-    final result = img.Image(width: norm.width, height: norm.height);
-    const amount = 1.35;
-    const threshold = 2;
-    for (var y = 0; y < norm.height; y++) {
-      for (var x = 0; x < norm.width; x++) {
-        final np = norm.getPixel(x, y);
-        final bp = blurredNorm.getPixel(x, y);
-
-        final diffR = np.r - bp.r;
-        final diffG = np.g - bp.g;
-        final diffB = np.b - bp.b;
-
-        final r = (diffR.abs() >= threshold ? np.r + amount * diffR : np.r.toDouble())
-            .round()
-            .clamp(0, 255);
-        final g = (diffG.abs() >= threshold ? np.g + amount * diffG : np.g.toDouble())
-            .round()
-            .clamp(0, 255);
-        final b = (diffB.abs() >= threshold ? np.b + amount * diffB : np.b.toDouble())
-            .round()
-            .clamp(0, 255);
-
-        result.setPixelRgba(x, y, r, g, b, np.a.toInt());
-      }
-    }
-
-    return result;
+    final pass = _enhanceShadowPass(src);
+    // On dim white pages, reuse the dedicated Shadow removal filter's
+    // normalized luminance as an extra lift for bright paper pixels. This is
+    // exactly the shadow filter's shadow removal, blended into Enhance and
+    // restricted to low-saturation paper so artwork stays colourful.
+    final useShadowLuminance = pass.whitePaper && pass.referenceLum < 232.0;
+    final shadowLuminance =
+        useShadowLuminance ? internalShadowRemovalLuminance(src) : null;
+    return _enhanceFinalize(
+      pass.image,
+      pass.targetLum,
+      referenceLum: pass.referenceLum,
+      whitePaper: pass.whitePaper,
+      shadowLuminance: shadowLuminance,
+    );
   }
 
   /// Adaptively adjusts brightness and contrast for dark/underexposed images.
@@ -1283,11 +1228,10 @@ class DocumentEnhancementService {
     for (var gy = 0; gy < cells; gy++) {
       for (var gx = 0; gx < cells; gx++) {
         final x0 = (gx * src.width / cells).floor();
-        final x1 = (((gx + 1) * src.width / cells).floor())
-            .clamp(0, src.width);
+        final x1 = (((gx + 1) * src.width / cells).floor()).clamp(0, src.width);
         final y0 = (gy * src.height / cells).floor();
-        final y1 = (((gy + 1) * src.height / cells).floor())
-            .clamp(0, src.height);
+        final y1 =
+            (((gy + 1) * src.height / cells).floor()).clamp(0, src.height);
         var sum = 0.0;
         var count = 0;
         for (var y = y0; y < y1; y += 4) {
@@ -1302,10 +1246,9 @@ class DocumentEnhancementService {
     }
     if (values.isEmpty) return false;
     final mean = values.reduce((a, b) => a + b) / values.length;
-    final variance = values
-            .map((v) => (v - mean) * (v - mean))
-            .reduce((a, b) => a + b) /
-        values.length;
+    final variance =
+        values.map((v) => (v - mean) * (v - mean)).reduce((a, b) => a + b) /
+            values.length;
     return math.sqrt(variance) > 12.0;
   }
 
@@ -1363,8 +1306,7 @@ class DocumentEnhancementService {
     final result = img.Image(width: outW, height: outH);
     for (var y = 0; y < outH; y++) {
       for (var x = 0; x < outW; x++) {
-        final denom =
-            matrix[6] * x + matrix[7] * y + matrix[8];
+        final denom = matrix[6] * x + matrix[7] * y + matrix[8];
         if (denom.abs() < 1e-8) {
           result.setPixelRgb(x, y, 255, 255, 255);
           continue;
@@ -1401,8 +1343,7 @@ class DocumentEnhancementService {
   }
 
   static double _dist(Offset a, Offset b) =>
-      math.sqrt((a.dx - b.dx) * (a.dx - b.dx) +
-          (a.dy - b.dy) * (a.dy - b.dy));
+      math.sqrt((a.dx - b.dx) * (a.dx - b.dx) + (a.dy - b.dy) * (a.dy - b.dy));
 
   static int _bilinear(
       double v00, double v10, double v01, double v11, double fx, double fy) {
@@ -1456,4 +1397,484 @@ class DocumentEnhancementService {
     h[8] = 1.0;
     return h;
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Enhance (document shadow removal) helpers
+// ─────────────────────────────────────────────────────────────────────────
+
+class _EnhanceField {
+  const _EnhanceField(this.field, this.reference);
+
+  final img.Image field;
+  final List<double> reference;
+}
+
+class _EnhancePass {
+  const _EnhancePass(
+    this.image,
+    this.targetLum, {
+    this.referenceLum = 0,
+    this.whitePaper = false,
+  });
+
+  final img.Image image;
+  final double targetLum;
+  final double referenceLum;
+  final bool whitePaper;
+}
+
+double _enhanceLum(num r, num g, num b) => 0.299 * r + 0.587 * g + 0.114 * b;
+
+double _enhanceSaturation(num r, num g, num b) {
+  final hi = math.max(r, math.max(g, b));
+  final lo = math.min(r, math.min(g, b));
+  return hi <= 0 ? 0 : (hi - lo) / hi;
+}
+
+double _enhanceSmoothStep(double edge0, double edge1, double x) {
+  final t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+  return t * t * (3 - 2 * t);
+}
+
+double _enhancePercentile(List<double> sorted, double t) =>
+    sorted[(sorted.length * t).floor().clamp(0, sorted.length - 1)];
+
+/// One separable pass of a square dilation (max) or erosion (min) using a
+/// sliding-window monotonic queue. This is O(width * height) instead of
+/// O(width * height * radius), which keeps the enhance filter responsive on
+/// full-resolution camera images.
+img.Image _enhanceMorphology(
+  img.Image input,
+  int radius, {
+  required bool horizontal,
+  required bool dilate,
+}) {
+  final w = input.width;
+  final h = input.height;
+  final output = img.Image(width: w, height: h);
+  final length = horizontal ? w : h;
+  final lines = horizontal ? h : w;
+  final r = math.min(radius, length - 1);
+  final valuesR = Uint8List(length);
+  final valuesG = Uint8List(length);
+  final valuesB = Uint8List(length);
+  final queueR = List<int>.filled(length, 0);
+  final queueG = List<int>.filled(length, 0);
+  final queueB = List<int>.filled(length, 0);
+
+  for (var line = 0; line < lines; line++) {
+    for (var i = 0; i < length; i++) {
+      final p = horizontal ? input.getPixel(i, line) : input.getPixel(line, i);
+      valuesR[i] = p.r.toInt();
+      valuesG[i] = p.g.toInt();
+      valuesB[i] = p.b.toInt();
+    }
+
+    var headR = 0, tailR = 0;
+    var headG = 0, tailG = 0;
+    var headB = 0, tailB = 0;
+
+    void push(int index) {
+      if (dilate) {
+        while (tailR > headR && valuesR[queueR[tailR - 1]] <= valuesR[index]) {
+          tailR--;
+        }
+        queueR[tailR++] = index;
+        while (tailG > headG && valuesG[queueG[tailG - 1]] <= valuesG[index]) {
+          tailG--;
+        }
+        queueG[tailG++] = index;
+        while (tailB > headB && valuesB[queueB[tailB - 1]] <= valuesB[index]) {
+          tailB--;
+        }
+        queueB[tailB++] = index;
+      } else {
+        while (tailR > headR && valuesR[queueR[tailR - 1]] >= valuesR[index]) {
+          tailR--;
+        }
+        queueR[tailR++] = index;
+        while (tailG > headG && valuesG[queueG[tailG - 1]] >= valuesG[index]) {
+          tailG--;
+        }
+        queueG[tailG++] = index;
+        while (tailB > headB && valuesB[queueB[tailB - 1]] >= valuesB[index]) {
+          tailB--;
+        }
+        queueB[tailB++] = index;
+      }
+    }
+
+    // Prime the window with [0, r); the loop below adds i + r each step.
+    final primeEnd = math.min(r, length);
+    for (var k = 0; k < primeEnd; k++) {
+      push(k);
+    }
+
+    for (var i = 0; i < length; i++) {
+      final add = i + r;
+      if (add < length) push(add);
+      final removeBefore = i - r;
+      while (headR < tailR && queueR[headR] < removeBefore) {
+        headR++;
+      }
+      while (headG < tailG && queueG[headG] < removeBefore) {
+        headG++;
+      }
+      while (headB < tailB && queueB[headB] < removeBefore) {
+        headB++;
+      }
+      final outR = valuesR[queueR[headR]];
+      final outG = valuesG[queueG[headG]];
+      final outB = valuesB[queueB[headB]];
+      if (horizontal) {
+        output.setPixelRgb(i, line, outR, outG, outB);
+      } else {
+        output.setPixelRgb(line, i, outR, outG, outB);
+      }
+    }
+  }
+  return output;
+}
+
+/// Estimates the smooth paper/background illumination and its well-lit
+/// reference colour. Runs on a downscaled copy for speed; the smooth field is
+/// upscaled for the full-resolution correction.
+_EnhanceField _enhanceIlluminationField(img.Image src) {
+  const maxDim = 320;
+  final scale = math.max(1.0, math.max(src.width, src.height) / maxDim);
+  final sw = math.max(8, (src.width / scale).round());
+  final sh = math.max(8, (src.height / scale).round());
+  final small = img.copyResize(
+    src,
+    width: sw,
+    height: sh,
+    interpolation: img.Interpolation.average,
+  );
+
+  // Closing (dilate then erode) removes text and fine print while keeping the
+  // broad cast-shadow gradients, including the parts that fall on artwork.
+  final radius = (math.min(sw, sh) * 0.08).round().clamp(8, 16).toInt();
+  final dilated = _enhanceMorphology(
+    _enhanceMorphology(small, radius, horizontal: true, dilate: true),
+    radius,
+    horizontal: false,
+    dilate: true,
+  );
+  final closed = _enhanceMorphology(
+    _enhanceMorphology(dilated, radius, horizontal: true, dilate: false),
+    radius,
+    horizontal: false,
+    dilate: false,
+  );
+  // gaussianBlur mutates its input; keep the field source intact.
+  final smooth = img.gaussianBlur(closed.clone(), radius: 3);
+
+  // Morphological closing settles on the brightest local pixel, which biases
+  // the page level high on textured paper. Calibrate it against actual paper
+  // pixels so shadowed paper lands on the target level instead of staying
+  // slightly grey. Only low-saturation, mid/bright pixels are sampled, so
+  // coloured artwork does not drag the calibration.
+  final ratios = <double>[];
+  for (var y = 0; y < sh; y++) {
+    for (var x = 0; x < sw; x++) {
+      final p = small.getPixel(x, y);
+      final f = smooth.getPixel(x, y);
+      final fieldLum = _enhanceLum(f.r, f.g, f.b);
+      if (fieldLum < 20) continue;
+      final sourceLum = _enhanceLum(p.r, p.g, p.b);
+      if (sourceLum < 45) continue;
+      if (_enhanceSaturation(p.r, p.g, p.b) > 0.32) continue;
+      ratios.add((sourceLum / fieldLum).clamp(0.50, 1.15));
+    }
+  }
+  if (ratios.length > 60) {
+    ratios.sort();
+    final calibration = _enhancePercentile(ratios, 0.72).clamp(0.65, 1.08);
+    for (var y = 0; y < sh; y++) {
+      for (var x = 0; x < sw; x++) {
+        final p = smooth.getPixel(x, y);
+        smooth.setPixelRgb(
+          x,
+          y,
+          (p.r * calibration).round().clamp(0, 255),
+          (p.g * calibration).round().clamp(0, 255),
+          (p.b * calibration).round().clamp(0, 255),
+        );
+      }
+    }
+  }
+
+  // Reference = the well-lit page colour (upper tail, avoiding specular
+  // highlights). The colour is kept so a brown/coloured page stays brown.
+  final lums = <double>[];
+  for (var y = 0; y < sh; y++) {
+    for (var x = 0; x < sw; x++) {
+      final p = smooth.getPixel(x, y);
+      lums.add(_enhanceLum(p.r, p.g, p.b));
+    }
+  }
+  lums.sort();
+  final referenceLum = _enhancePercentile(lums, 0.88);
+  final rs = <double>[];
+  final gs = <double>[];
+  final bs = <double>[];
+  for (var y = 0; y < sh; y++) {
+    for (var x = 0; x < sw; x++) {
+      final p = smooth.getPixel(x, y);
+      final l = _enhanceLum(p.r, p.g, p.b);
+      if (l >= referenceLum - 8 && l <= referenceLum + 14) {
+        rs.add(p.r.toDouble());
+        gs.add(p.g.toDouble());
+        bs.add(p.b.toDouble());
+      }
+    }
+  }
+  rs.sort();
+  gs.sort();
+  bs.sort();
+  final reference = rs.isEmpty
+      ? <double>[referenceLum, referenceLum, referenceLum]
+      : <double>[
+          _enhancePercentile(rs, 0.5),
+          _enhancePercentile(gs, 0.5),
+          _enhancePercentile(bs, 0.5),
+        ];
+
+  final field = img.copyResize(
+    smooth,
+    width: src.width,
+    height: src.height,
+    interpolation: img.Interpolation.linear,
+  );
+
+  return _EnhanceField(field, reference);
+}
+
+_EnhancePass _enhanceShadowPass(img.Image src) {
+  const chromaWeight = 0.9;
+  final estimate = _enhanceIlluminationField(src);
+  final field = estimate.field;
+  final reference = estimate.reference;
+  final referenceLum = _enhanceLum(
+    reference[0],
+    reference[1],
+    reference[2],
+  );
+  if (referenceLum < 20) {
+    return _EnhancePass(
+      img.adjustColor(src.clone(), contrast: 1.05, saturation: 1.04),
+      235.0,
+      referenceLum: referenceLum,
+    );
+  }
+
+  final referenceSat = _enhanceSaturation(
+    reference[0],
+    reference[1],
+    reference[2],
+  );
+  // White-ish paper is exposed like a clean scan. Coloured paper keeps its
+  // natural (well-lit) level so the page colour is preserved.
+  final whitePaper = referenceSat < 0.20 && referenceLum > 150;
+  final targetLum = whitePaper ? 244.0 : referenceLum;
+  final baseGain = targetLum / referenceLum;
+
+  final out = img.Image(width: src.width, height: src.height);
+  for (var y = 0; y < src.height; y++) {
+    for (var x = 0; x < src.width; x++) {
+      final p = src.getPixel(x, y);
+      final f = field.getPixel(x, y);
+      final fieldR = math.max(8.0, f.r.toDouble());
+      final fieldG = math.max(8.0, f.g.toDouble());
+      final fieldB = math.max(8.0, f.b.toDouble());
+      final fieldLum = math.max(8.0, _enhanceLum(fieldR, fieldG, fieldB));
+
+      // Only real darkening is treated as shadow; tiny gradients and paper
+      // texture are left alone.
+      final darkness = (1.0 - fieldLum / referenceLum).clamp(0.0, 1.0);
+      final shadowMask = _enhanceSmoothStep(0.02, 0.14, darkness);
+
+      final scalarGain = (referenceLum / fieldLum).clamp(1.0, 5.0);
+      // Colour casts are corrected on paper/ink. Highly saturated art keeps
+      // the scalar (luminance-only) gain, preserving its hue and gradients.
+      final pixelSat = _enhanceSaturation(p.r, p.g, p.b);
+      final localChromaWeight =
+          chromaWeight * (1.0 - _enhanceSmoothStep(0.30, 0.60, pixelSat));
+
+      double channelGain(double refChannel, double fieldChannel) {
+        final perChannel = (refChannel / fieldChannel).clamp(0.6, 5.0);
+        final factor = localChromaWeight.clamp(0.0, 1.0);
+        return scalarGain + (perChannel - scalarGain) * factor;
+      }
+
+      var gainR = channelGain(reference[0], fieldR);
+      var gainG = channelGain(reference[1], fieldG);
+      var gainB = channelGain(reference[2], fieldB);
+      gainR = 1.0 + (gainR - 1.0) * shadowMask;
+      gainG = 1.0 + (gainG - 1.0) * shadowMask;
+      gainB = 1.0 + (gainB - 1.0) * shadowMask;
+
+      var outR = p.r * baseGain * gainR;
+      var outG = p.g * baseGain * gainG;
+      var outB = p.b * baseGain * gainB;
+
+      // A cast shadow frequently carries a colour cast (yellow/warm indoor
+      // light). Neutralise low-saturation shadowed paper/ink slightly so it
+      // matches the lit paper; saturated artwork is left untouched.
+      final desat = 1.0 -
+          0.5 * shadowMask * (1.0 - _enhanceSmoothStep(0.15, 0.35, pixelSat));
+      final outLum = _enhanceLum(outR, outG, outB);
+      outR = outLum + (outR - outLum) * desat;
+      outG = outLum + (outG - outLum) * desat;
+      outB = outLum + (outB - outLum) * desat;
+
+      out.setPixelRgba(
+        x,
+        y,
+        outR.round().clamp(0, 255),
+        outG.round().clamp(0, 255),
+        outB.round().clamp(0, 255),
+        p.a.toInt(),
+      );
+    }
+  }
+  return _EnhancePass(
+    out,
+    targetLum,
+    referenceLum: referenceLum,
+    whitePaper: whitePaper,
+  );
+}
+
+img.Image _enhanceFinalize(
+  img.Image input,
+  double targetLum, {
+  double referenceLum = 0,
+  bool whitePaper = false,
+  img.Image? shadowLuminance,
+}) {
+  final target = targetLum.clamp(1.0, 255.0).toDouble();
+
+  // Reflectance contrast: paper stays at the target level while dark,
+  // low-chroma ink is pushed toward true black. Saturated artwork bypasses
+  // the curve, so printed colour gradients are not flattened.
+  final contrasted = img.Image(width: input.width, height: input.height);
+  for (var y = 0; y < input.height; y++) {
+    for (var x = 0; x < input.width; x++) {
+      final p = input.getPixel(x, y);
+      final l = _enhanceLum(p.r, p.g, p.b);
+      if (l < 1) {
+        contrasted.setPixelRgba(
+          x,
+          y,
+          p.r.toInt(),
+          p.g.toInt(),
+          p.b.toInt(),
+          p.a.toInt(),
+        );
+        continue;
+      }
+      var effectiveL = l;
+      if (shadowLuminance != null) {
+        final shadowPixel = shadowLuminance.getPixel(x, y);
+        final shadowL = _enhanceLum(
+          shadowPixel.r,
+          shadowPixel.g,
+          shadowPixel.b,
+        );
+        final sat = _enhanceSaturation(p.r, p.g, p.b);
+        final paperWeight = 1.0 - _enhanceSmoothStep(0.20, 0.45, sat);
+        final paperGate = _enhanceSmoothStep(
+          target * 0.45,
+          target * 0.70,
+          effectiveL,
+        );
+        if (shadowL > effectiveL) {
+          final weight = paperWeight * paperGate;
+          effectiveL += (shadowL - effectiveL) * weight;
+        }
+      }
+      final ratio = (effectiveL / target).clamp(0.0, 1.4);
+      final sat = _enhanceSaturation(p.r, p.g, p.b);
+      final inkness = 1.0 - _enhanceSmoothStep(0.18, 0.50, sat);
+      final exponent = 1.0 + 1.2 * inkness;
+      final protect = 1.0 - _enhanceSmoothStep(0.65, 0.85, ratio);
+      final curved = math.pow(ratio, exponent).toDouble();
+      final newRatio = ratio + (curved - ratio) * protect;
+      final newLum = newRatio * target;
+      final scale = newLum / l;
+      contrasted.setPixelRgba(
+        x,
+        y,
+        (p.r * scale).round().clamp(0, 255),
+        (p.g * scale).round().clamp(0, 255),
+        (p.b * scale).round().clamp(0, 255),
+        p.a.toInt(),
+      );
+    }
+  }
+
+  // Dim white paper (common with phone cameras) is gently lifted toward the
+  // clean-scan target. Only bright, low-saturation paper pixels are touched,
+  // and coloured or already-bright pages are skipped, so artwork and
+  // cardboard colours are not washed out. This also removes the faint paper
+  // level difference a cast shadow can leave behind.
+  final liftStrength = whitePaper && referenceLum < 244.0
+      ? (1.0 - _enhanceSmoothStep(228.0, 244.0, referenceLum)).toDouble()
+      : 0.0;
+  // Luminance-only unsharp mask. gaussianBlur mutates its input, so clone it
+  // first or the "sharpened" result is actually just a blurred page.
+  final blurred = img.gaussianBlur(contrasted.clone(), radius: 2);
+  final result = img.Image(width: input.width, height: input.height);
+  for (var y = 0; y < input.height; y++) {
+    for (var x = 0; x < input.width; x++) {
+      final p = contrasted.getPixel(x, y);
+      final soft = blurred.getPixel(x, y);
+      final l = _enhanceLum(p.r, p.g, p.b);
+      if (l < 1) {
+        result.setPixelRgba(
+          x,
+          y,
+          p.r.toInt(),
+          p.g.toInt(),
+          p.b.toInt(),
+          p.a.toInt(),
+        );
+        continue;
+      }
+      final softLum = _enhanceLum(soft.r, soft.g, soft.b);
+      var detail = l - softLum;
+      if (detail.abs() < 2.0) detail = 0;
+      var newLum = (l + detail * 1.3).clamp(0.0, 255.0);
+
+      if (liftStrength > 0.01) {
+        final sat = _enhanceSaturation(p.r, p.g, p.b);
+        final paperWeight = 1.0 - _enhanceSmoothStep(0.20, 0.45, sat);
+        final bright = _enhanceSmoothStep(target * 0.60, target * 0.90, newLum);
+        final amount = paperWeight * bright * liftStrength;
+        newLum += (target - newLum) * amount;
+      }
+
+      final scale = newLum / l;
+      // A small saturation lift gives printed colours and barcodes the punch
+      // of a real scan, then a gentle contrast pass. Both are folded into this
+      // loop to keep the full-resolution path fast.
+      var outR = newLum + (p.r * scale - newLum) * 1.08;
+      var outG = newLum + (p.g * scale - newLum) * 1.08;
+      var outB = newLum + (p.b * scale - newLum) * 1.08;
+      outR = 127.5 + (outR - 127.5) * 1.02;
+      outG = 127.5 + (outG - 127.5) * 1.02;
+      outB = 127.5 + (outB - 127.5) * 1.02;
+      result.setPixelRgba(
+        x,
+        y,
+        outR.round().clamp(0, 255),
+        outG.round().clamp(0, 255),
+        outB.round().clamp(0, 255),
+        p.a.toInt(),
+      );
+    }
+  }
+  return result;
 }

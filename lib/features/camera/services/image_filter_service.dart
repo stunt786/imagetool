@@ -104,9 +104,7 @@ img.Image _claheLuminance(img.Image src) {
         cdf += hist[i];
         lut[i] = count <= cdfMin
             ? i
-            : (((cdf - cdfMin) / (count - cdfMin)) * 255)
-                .round()
-                .clamp(0, 255);
+            : (((cdf - cdfMin) / (count - cdfMin)) * 255).round().clamp(0, 255);
       }
       luts.add(lut);
     }
@@ -134,7 +132,8 @@ img.Image _claheLuminance(img.Image src) {
       final p = src.getPixel(x, y);
       final oldL = lum[y * w + x];
       if (oldL < 1) continue;
-      final newL = sampleLut(x.toDouble(), y.toDouble(), oldL.round().clamp(0, 255));
+      final newL =
+          sampleLut(x.toDouble(), y.toDouble(), oldL.round().clamp(0, 255));
       final scale = (newL / oldL).clamp(0.25, 3.0);
       out.setPixelRgb(
         x,
@@ -208,60 +207,9 @@ Uint8List? _isolateApplyShadowRemoval(Map<String, dynamic> params) {
   final image = img.decodeImage(bytes);
   if (image == null) return null;
 
-  final gray = img.grayscale(image);
-
-  // Illumination estimation via morphological closing (dilate then erode) on
-  // a downsampled copy: removes text cleanly without the halo a pure
-  // dilation leaves around dark regions.
-  const bgDim = 64;
-  final smallW = math.max(16, gray.width ~/ bgDim);
-  final smallH = math.max(16, gray.height ~/ bgDim);
-  final small = img.copyResize(gray, width: smallW, height: smallH);
-  final dilated = img.Image(width: smallW, height: smallH);
-  const k = 2;
-  for (var y = 0; y < smallH; y++) {
-    for (var x = 0; x < smallW; x++) {
-      var maxV = 0;
-      for (var dy = -k; dy <= k; dy++) {
-        final ny = (y + dy).clamp(0, smallH - 1);
-        for (var dx = -k; dx <= k; dx++) {
-          final nx = (x + dx).clamp(0, smallW - 1);
-          final v = small.getPixel(nx, ny).r.toInt();
-          if (v > maxV) maxV = v;
-        }
-      }
-      dilated.setPixelRgba(x, y, maxV, maxV, maxV, 255);
-    }
-  }
-  final closed = img.Image(width: smallW, height: smallH);
-  for (var y = 0; y < smallH; y++) {
-    for (var x = 0; x < smallW; x++) {
-      var minV = 255;
-      for (var dy = -k; dy <= k; dy++) {
-        final ny = (y + dy).clamp(0, smallH - 1);
-        for (var dx = -k; dx <= k; dx++) {
-          final nx = (x + dx).clamp(0, smallW - 1);
-          final v = dilated.getPixel(nx, ny).r.toInt();
-          if (v < minV) minV = v;
-        }
-      }
-      closed.setPixelRgba(x, y, minV, minV, minV, 255);
-    }
-  }
-  final blurredSmall = img.gaussianBlur(closed, radius: 4);
-  final bg = img.copyResize(blurredSmall, width: gray.width, height: gray.height);
-
-  // Division normalization to flatten uneven shadows into clean document background
-  for (var y = 0; y < gray.height; y++) {
-    for (var x = 0; x < gray.width; x++) {
-      final orig = gray.getPixel(x, y).r.toDouble();
-      final bgVal = bg.getPixel(x, y).r.toDouble().clamp(1.0, 255.0);
-      final val = ((orig / bgVal) * 235.0).clamp(0.0, 255.0).toInt();
-      gray.setPixelRgba(x, y, val, val, val, 255);
-    }
-  }
-
-  final processed = img.adjustColor(gray, contrast: 1.15, brightness: 1.05);
+  // Shared with the Enhance filter so both remove the same cast shadows.
+  final processed =
+      DocumentEnhancementService.internalShadowRemovalLuminance(image);
   return Uint8List.fromList(img.encodeJpg(processed, quality: 92));
 }
 
@@ -278,19 +226,22 @@ Uint8List? _isolateApplyFilter(Map<String, dynamic> params) {
   if (filterName == 'autoFlatten') {
     final image = img.decodeImage(bytes);
     if (image == null) return null;
-    final flattened = DocumentEnhancementService.internalAutoFlattenSmooth(image);
+    final flattened =
+        DocumentEnhancementService.internalAutoFlattenSmooth(image);
     return Uint8List.fromList(img.encodeJpg(flattened, quality: 92));
   }
   if (filterName == 'antiLight') {
     final image = img.decodeImage(bytes);
     if (image == null) return null;
-    final corrected = DocumentEnhancementService.internalAutocorrectAntiLightShadows(image);
+    final corrected =
+        DocumentEnhancementService.internalAutocorrectAntiLightShadows(image);
     return Uint8List.fromList(img.encodeJpg(corrected, quality: 92));
   }
   if (filterName == 'autoBrighten') {
     final image = img.decodeImage(bytes);
     if (image == null) return null;
-    final brightened = DocumentEnhancementService.internalAutoAdjustDarkImage(image);
+    final brightened =
+        DocumentEnhancementService.internalAutoAdjustDarkImage(image);
     return Uint8List.fromList(img.encodeJpg(brightened, quality: 92));
   }
   if (filterName == 'smartScan') {
@@ -323,7 +274,8 @@ Uint8List? _isolateApplyFilter(Map<String, dynamic> params) {
       processed = img.invert(image);
     case 'sepia':
       processed = img.sepia(image);
-      processed = img.adjustColor(processed, saturation: 0.85, brightness: 1.05);
+      processed =
+          img.adjustColor(processed, saturation: 0.85, brightness: 1.05);
     case 'warm':
       processed = img.adjustColor(
         image,
